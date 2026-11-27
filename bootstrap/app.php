@@ -1,10 +1,11 @@
 <?php
 
+use App\Http\Middleware\EnsureAdminAuthenticated;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Request;
-use App\Http\Middleware\EnsureAdminAuthenticated;
 
 return Application::configure(basePath: dirname(__DIR__))
     ->withRouting(
@@ -22,4 +23,17 @@ return Application::configure(basePath: dirname(__DIR__))
         $exceptions->shouldRenderJsonWhen(
             fn (Request $request) => $request->is('api/*') || $request->expectsJson(),
         );
+
+        // Backend Spring Boot injoignable (arrêté, timeout réseau)
+        $exceptions->render(function (ConnectionException $e, Request $request) {
+            if ($request->expectsJson()) {
+                return null;
+            }
+
+            $message = 'Le serveur MaliTrans est injoignable. Réessayez dans un instant.';
+
+            return $request->isMethod('GET') && ! $request->routeIs('admin.login')
+                ? response()->view('admin.erreur-api', ['message' => $message], 503)
+                : back()->withErrors(['api' => $message])->withInput($request->except('password', 'motDePasse'));
+        });
     })->create();

@@ -1,4 +1,5 @@
 <?php
+
 namespace App\Http\Controllers;
 
 use App\Services\MaliTransApiService;
@@ -7,59 +8,67 @@ use Illuminate\Support\Facades\Session;
 
 class AdminAuthController extends Controller
 {
-    protected MaliTransApiService $api;
+    /**
+     * Rôles autorisés à se connecter au back-office d'administration.
+     */
+    private const ROLES_AUTORISES = ['ROLE_ADMIN'];
 
-    public function __construct(MaliTransApiService $api)
-    {
-        $this->api = $api;
-    }
+    public function __construct(private readonly MaliTransApiService $api) {}
 
     public function showLoginForm()
     {
         if (Session::has('admin_token')) {
             return redirect()->route('admin.dashboard');
         }
+
         return view('admin.auth.login');
     }
 
     public function login(Request $request)
     {
-        $request->validate([
+        $credentials = $request->validate([
             'email' => 'required|email',
-            'password' => 'required',
+            'password' => 'required|string',
         ]);
 
-        // Appel vers l'endpoint d'authentification de votre backend Spring Boot
-        // Adaptez l'URL '/auth/connexion' selon votre configuration Spring Security / Auth API
         $response = $this->api->post('/auth/connexion', [
-            'email' => $request->email,
-            'motDePasse' => $request->password,
+            'email' => $credentials['email'],
+            'motDePasse' => $credentials['password'],
         ]);
 
-        if ($response->successful()) {
-            $data = $response->json();
+        if ($response->failed()) {
+            $message = match ($response->status()) {
+                401 => 'Email ou mot de passe incorrect.',
+                403 => $response->json('message') ?: 'Ce compte est suspendu ou inactif.',
+                default => $response->json('message') ?: 'Connexion impossible pour le moment.',
+            };
 
-            // Stockage sécurisé du token JWT et des infos de l'admin
-            Session::put('admin_token', $data['token'] ?? $data['accessToken']);
-            Session::put('admin_user', $data);
-
-            return redirect()->route('admin.dashboard')
-                ->with('success', 'Connexion réussie. Bienvenue sur le panneau d\'administration.');
+            return back()->withErrors(['email' => $message])->onlyInput('email');
         }
 
-        return back()->withErrors([
-            'email' => 'Identifiants invalides ou accès non autorisé.'
-        ])->withInput();
+        $data = $response->json();
+
+        if (! in_array($data['role'] ?? null, self::ROLES_AUTORISES, true)) {
+            return back()->withErrors([
+                'email' => 'Ce compte n’a pas accès à l’administration.',
+            ])->onlyInput('email');
+        }
+
+        $request->session()->regenerate();
+        Session::put('admin_token', $data['token'] ?? $data['accessToken'] ?? null);
+        Session::put('admin_user', collect($data)->except(['token', 'accessToken', 'type'])->all());
+
+        return redirect()->intended(route('admin.dashboard'))
+            ->with('success', 'Connexion réussie. Bienvenue sur le panneau d\'administration.');
     }
 
-    public function logout()
+    public function logout(Request $request)
     {
         Session::forget(['admin_token', 'admin_user']);
-        Session::invalidate();
-        Session::regenerateToken();
+        $request->session()->invalidate();
+        $request->session()->regenerateToken();
 
         return redirect()->route('admin.login')
             ->with('success', 'Vous avez été déconnecté avec succès.');
     }
 }
-

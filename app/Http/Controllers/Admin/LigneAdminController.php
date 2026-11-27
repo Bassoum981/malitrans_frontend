@@ -3,99 +3,190 @@
 namespace App\Http\Controllers\Admin;
 
 use App\Http\Controllers\Controller;
+use App\Services\MaliTransApiService;
+use App\Support\GenerateurIdentifiant;
+use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Http;
-use Illuminate\Support\Facades\Session;
+use Illuminate\View\View;
 
+/**
+ * Réseau : lignes et arrêts (voir API.md §5.3).
+ */
 class LigneAdminController extends Controller
 {
-    private string $baseUrl;
+    /** Série des numéros de ligne générés : L-01, L-02… */
+    private const PREFIXE_LIGNE = 'L';
 
-    public function __construct()
-    {
-        // Pointe vers /api/admin/lignes
-        $this->baseUrl = config('services.springboot.url', 'http://localhost:8080/api') . '/admin/lignes';
-    }
+    private const CHIFFRES_LIGNE = 2;
 
-    /**
-     * Helper pour injecter automatiquement le token JWT de l'administrateur connecté.
-     */
-    private function api()
-    {
-        $token = Session::get('admin_token');
-        return Http::withToken($token);
-    }
+    public function __construct(private readonly MaliTransApiService $api) {}
 
-    public function index()
+    // ==========================================
+    // LIGNES
+    // ==========================================
+
+    public function index(): View
     {
-        $response = $this->api()->get($this->baseUrl);
-        $lignes = $response->successful() ? $response->json() : [];
+        $lignes = $this->api->liste($this->api->get('/admin/lignes'));
 
         return view('admin.exploitation.lignes.index', compact('lignes'));
     }
 
-    public function create()
+    public function create(): View
     {
-        return view('admin.exploitation.lignes.create');
+        $numero = $this->numeroSuivant($this->api->liste($this->api->get('/admin/lignes')));
+
+        return view('admin.exploitation.lignes.create', compact('numero'));
     }
 
-    public function store(Request $request)
+    public function store(Request $request): RedirectResponse
     {
-        $request->validate([
-            'numero' => 'required|string|max:50',
+        $payload = $this->payloadLigne($request->validate($this->reglesLigne()));
+
+        if (empty($payload['numero'])) {
+            $payload['numero'] = $this->numeroSuivant($this->api->liste($this->api->get('/admin/lignes')));
+        }
+
+        $response = $this->api->post('/admin/lignes', $payload);
+
+        if ($response->failed()) {
+            return back()->withErrors($this->api->erreurs($response, 'Erreur lors de la création de la ligne.'))->withInput();
+        }
+
+        $ligne = $response->json();
+
+        return redirect()->route('admin.lignes.show', $ligne['id'])
+            ->with('success', "Ligne {$payload['numero']} créée. Ajoutez maintenant ses arrêts.");
+    }
+
+    public function show(string $id): View|RedirectResponse
+    {
+        $response = $this->api->get("/lignes/{$id}");
+
+        if ($response->failed()) {
+            return redirect()->route('admin.lignes.index')
+                ->withErrors($this->api->erreurs($response, 'Ligne introuvable.'));
+        }
+
+        $ligne = $response->json();
+        $arrets = collect($ligne['arrets'] ?? [])->sortBy('ordre')->values()->all();
+        $ordreSuivant = (int) collect($arrets)->max('ordre') + 1;
+
+        return view('admin.exploitation.lignes.show', compact('ligne', 'arrets', 'ordreSuivant'));
+    }
+
+    public function update(Request $request, string $id): RedirectResponse
+    {
+        $regles = $this->reglesLigne();
+        $regles['numero'] = 'required|string|max:50';
+
+        $response = $this->api->put("/admin/lignes/{$id}", $this->payloadLigne($request->validate($regles)));
+
+        if ($response->failed()) {
+            return back()->withErrors($this->api->erreurs($response, 'Erreur lors de la mise à jour de la ligne.'))->withInput();
+        }
+
+        return back()->with('success', 'Ligne mise à jour avec succès.');
+    }
+
+    public function destroy(string $id): RedirectResponse
+    {
+        $response = $this->api->delete("/admin/lignes/{$id}");
+
+        if ($response->failed()) {
+            return back()->withErrors($this->api->erreurs($response, 'Impossible de supprimer cette ligne.'));
+        }
+
+        return redirect()->route('admin.lignes.index')->with('success', 'Ligne supprimée avec succès.');
+    }
+
+    // ==========================================
+    // ARRÊTS
+    // ==========================================
+
+    public function storeArret(Request $request, string $id): RedirectResponse
+    {
+        $response = $this->api->post("/admin/lignes/{$id}/arrets", $this->payloadArret($request->validate($this->reglesArret())));
+
+        if ($response->failed()) {
+            return back()->withErrors($this->api->erreurs($response, 'Erreur lors de l’ajout de l’arrêt.'))->withInput();
+        }
+
+        return redirect()->route('admin.lignes.show', $id)->with('success', 'Arrêt ajouté à la ligne.');
+    }
+
+    public function updateArret(Request $request, string $id, string $arretId): RedirectResponse
+    {
+        $response = $this->api->put("/admin/arrets/{$arretId}", $this->payloadArret($request->validate($this->reglesArret())));
+
+        if ($response->failed()) {
+            return back()->withErrors($this->api->erreurs($response, 'Erreur lors de la mise à jour de l’arrêt.'))->withInput();
+        }
+
+        return redirect()->route('admin.lignes.show', $id)->with('success', 'Arrêt mis à jour.');
+    }
+
+    public function destroyArret(string $id, string $arretId): RedirectResponse
+    {
+        $response = $this->api->delete("/admin/arrets/{$arretId}");
+
+        if ($response->failed()) {
+            return back()->withErrors($this->api->erreurs($response, 'Impossible de supprimer cet arrêt.'));
+        }
+
+        return redirect()->route('admin.lignes.show', $id)->with('success', 'Arrêt supprimé.');
+    }
+
+    // ------------------------------------------------------------------
+
+    private function reglesLigne(): array
+    {
+        return [
+            'numero' => 'nullable|string|max:50',
             'nom' => 'required|string|max:255',
-            'tarif' => 'nullable|numeric',
-            'distance' => 'nullable|numeric',
-        ]);
-
-        // Utilisation de $this->api()->post(...) pour inclure le token JWT
-        $response = $this->api()->post($this->baseUrl, [
-            'numero' => $request->numero,
-            'nom' => $request->nom,
-            'couleur' => $request->couleur,
-            'distance' => $request->distance ? (float) $request->distance : null,
-            'tarif' => $request->tarif ? (float) $request->tarif : null,
-        ]);
-
-        if ($response->successful()) {
-            return redirect()->route('admin.lignes.index')->with('success', 'Ligne de transport créée avec succès.');
-        }
-
-        return back()->withErrors(['error' => 'Erreur Spring Boot (' . $response->status() . ') : ' . $response->body()])->withInput();
+            'couleur' => ['nullable', 'string', 'regex:/^#[0-9A-Fa-f]{6}$/'],
+            'distance' => 'nullable|numeric|min:0',
+            'tarif' => 'nullable|numeric|min:0',
+        ];
     }
 
-    public function update(Request $request, $id)
+    private function payloadLigne(array $donnees): array
     {
-        $request->validate([
-            'numero' => 'required|string|max:50',
-            'nom' => 'required|string|max:255',
-        ]);
-
-        // Utilisation de $this->api()->put(...) pour inclure le token JWT
-        $response = $this->api()->put("{$this->baseUrl}/{$id}", [
-            'numero' => $request->numero,
-            'nom' => $request->nom,
-            'couleur' => $request->couleur,
-            'distance' => $request->distance ? (float) $request->distance : null,
-            'tarif' => $request->tarif ? (float) $request->tarif : null,
-        ]);
-
-        if ($response->successful()) {
-            return back()->with('success', 'Ligne mise à jour avec succès.');
-        }
-
-        return back()->withErrors(['error' => 'Erreur lors de la mise à jour : ' . $response->body()]);
+        return [
+            'numero' => isset($donnees['numero']) ? strtoupper(trim($donnees['numero'])) : null,
+            'nom' => trim($donnees['nom']),
+            'couleur' => $donnees['couleur'] ?? null,
+            'distance' => isset($donnees['distance']) ? (float) $donnees['distance'] : null,
+            'tarif' => isset($donnees['tarif']) ? (float) $donnees['tarif'] : null,
+        ];
     }
 
-    public function destroy($id)
+    private function reglesArret(): array
     {
-        // Utilisation de $this->api()->delete(...) pour inclure le token JWT
-        $response = $this->api()->delete("{$this->baseUrl}/{$id}");
+        return [
+            'nom' => 'required|string|max:120',
+            'ordre' => 'required|integer|min:1',
+            'quartier' => 'nullable|string|max:120',
+            'commune' => 'nullable|string|max:120',
+            'latitude' => 'nullable|numeric|between:-90,90',
+            'longitude' => 'nullable|numeric|between:-180,180',
+        ];
+    }
 
-        if ($response->successful()) {
-            return back()->with('success', 'Ligne supprimée avec succès.');
-        }
+    private function payloadArret(array $donnees): array
+    {
+        return [
+            'nom' => trim($donnees['nom']),
+            'ordre' => (int) $donnees['ordre'],
+            'quartier' => $donnees['quartier'] ?? null,
+            'commune' => $donnees['commune'] ?? null,
+            'latitude' => isset($donnees['latitude']) ? (float) $donnees['latitude'] : null,
+            'longitude' => isset($donnees['longitude']) ? (float) $donnees['longitude'] : null,
+        ];
+    }
 
-        return back()->withErrors(['error' => 'Impossible de supprimer cette ligne.']);
+    private function numeroSuivant(array $lignes): string
+    {
+        return GenerateurIdentifiant::suivantDepuis($lignes, 'numero', self::PREFIXE_LIGNE, self::CHIFFRES_LIGNE);
     }
 }

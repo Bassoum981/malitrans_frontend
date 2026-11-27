@@ -1,201 +1,152 @@
 <?php
+
 namespace App\Http\Controllers\Admin;
 
 use App\Http\Controllers\Controller;
 use App\Services\MaliTransApiService;
+use App\Support\GenerateurIdentifiant;
+use App\Support\TypesEmployes;
+use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\View\View;
 
+/**
+ * CRUD des six types d'employés : /api/admin/employes/{type} (voir API.md §5.2).
+ *
+ * Le type est fourni par la route (`->defaults('type', …)` dans routes/web.php), lu via type().
+ * Libellés, champs et règles de chaque type : App\Support\TypesEmployes. Vues génériques : admin.employes.index / create.
+ */
 class AdminEmployeController extends Controller
 {
-    protected MaliTransApiService $api;
+    public function __construct(private readonly MaliTransApiService $api) {}
 
-    public function __construct(MaliTransApiService $api)
+    public function index(): View
     {
-        $this->api = $api;
+        $type = $this->type();
+
+        return view('admin.employes.index', [
+            'config' => TypesEmployes::get($type),
+            'employes' => $this->api->liste($this->api->get($this->endpoint($type))),
+        ]);
     }
 
-    // ==========================================
-    // 1. CHAUFFEURS
-    // ==========================================
-    public function indexChauffeurs()
+    public function create(): View
     {
-        $response = $this->api->get('/admin/employes/chauffeurs');
-        $chauffeurs = $response->successful() ? $response->json() : [];
-        return view('admin.employes.chauffeurs.index', compact('chauffeurs'));
+        $type = $this->type();
+        $employes = $this->api->liste($this->api->get($this->endpoint($type)));
+
+        return view('admin.employes.create', [
+            'config' => TypesEmployes::get($type),
+            'auto' => $this->identifiantsSuivants($type, $employes),
+        ]);
     }
 
-    public function createChauffeur()
+    public function store(Request $request): RedirectResponse
     {
-        return view('admin.employes.chauffeurs.create');
+        $type = $this->type();
+        $payload = $this->payload($request->validate(TypesEmployes::regles($type, creation: true)));
+
+        // Identifiants laissés vides : générés à partir de la liste à jour.
+        $auto = ['matricule', ...array_keys($this->champsAuto($type))];
+        if (collect($auto)->contains(fn ($champ) => empty($payload[$champ]))) {
+            $suivants = $this->identifiantsSuivants($type, $this->api->liste($this->api->get($this->endpoint($type))));
+            foreach ($suivants as $champ => $valeur) {
+                $payload[$champ] = ($payload[$champ] ?? null) ?: $valeur;
+            }
+        }
+
+        $response = $this->api->post($this->endpoint($type), $payload);
+
+        if ($response->failed()) {
+            return back()->withErrors($this->api->erreurs($response, 'Erreur lors de la création.'))
+                ->withInput($request->except('motDePasse'));
+        }
+
+        return redirect()->route("admin.{$type}.index")
+            ->with('success', TypesEmployes::get($type)['libelle'].' créé avec succès (matricule : '.$payload['matricule'].').');
     }
 
-    public function storeChauffeur(Request $request)
+    public function update(Request $request, string $id): RedirectResponse
     {
-        $response = $this->api->post('/admin/employes/chauffeurs', $request->all());
-        return $response->successful()
-            ? redirect()->route('admin.chauffeurs.index')->with('success', 'Chauffeur créé avec succès.')
-            : back()->withErrors($response->json()['message'] ?? 'Erreur lors de la création.')->withInput();
+        $type = $this->type();
+        $response = $this->api->put($this->endpoint($type)."/{$id}", $this->payload($request->validate(TypesEmployes::regles($type, creation: false))));
+
+        if ($response->failed()) {
+            return back()->withErrors($this->api->erreurs($response, 'Erreur lors de la mise à jour.'))
+                ->withInput($request->except('motDePasse'));
+        }
+
+        return redirect()->route("admin.{$type}.index")
+            ->with('success', TypesEmployes::get($type)['libelle'].' mis à jour avec succès.');
     }
 
-    public function updateChauffeur(Request $request, $id)
+    public function destroy(string $id): RedirectResponse
     {
-        $response = $this->api->put("/admin/employes/chauffeurs/{$id}", $request->all());
-        return $response->successful()
-            ? redirect()->route('admin.chauffeurs.index')->with('success', 'Chauffeur mis à jour avec succès.')
-            : back()->withErrors($response->json()['message'] ?? 'Erreur lors de la mise à jour.')->withInput();
+        $type = $this->type();
+        $response = $this->api->delete($this->endpoint($type)."/{$id}");
+
+        if ($response->failed()) {
+            return back()->withErrors($this->api->erreurs($response, 'Impossible de supprimer cet employé.'));
+        }
+
+        return redirect()->route("admin.{$type}.index")
+            ->with('success', TypesEmployes::get($type)['libelle'].' supprimé avec succès.');
     }
 
-    public function destroyChauffeur($id)
+    // ------------------------------------------------------------------
+
+    /**
+     * Type d'employé porté par la route (`->defaults('type', …)`).
+     */
+    private function type(): string
     {
-        $this->api->delete("/admin/employes/chauffeurs/{$id}");
-        return redirect()->route('admin.chauffeurs.index')->with('success', 'Chauffeur supprimé avec succès.');
+        $type = (string) request()->route('type');
+        abort_unless(TypesEmployes::existe($type), 404);
+
+        return $type;
     }
 
-    // ==========================================
-    // 2. CAISSIERS
-    // ==========================================
-    public function indexCaissiers()
+    private function endpoint(string $type): string
     {
-        $response = $this->api->get('/admin/employes/caissiers');
-        $caissiers = $response->successful() ? $response->json() : [];
-        return view('admin.employes.caissiers.index', compact('caissiers'));
+        return "/admin/employes/{$type}";
     }
 
-    public function createCaissier()
+    /**
+     * Corps envoyé à l'API : uniquement les champs connus, chaînes vides converties en null,
+     * mot de passe omis s'il n'est pas renseigné (modification).
+     */
+    private function payload(array $donnees): array
     {
-        return view('admin.employes.caissiers.create');
+        $payload = array_map(fn ($v) => is_string($v) ? (trim($v) === '' ? null : trim($v)) : $v, $donnees) + ['matricule' => null];
+
+        if (empty($payload['motDePasse'])) {
+            unset($payload['motDePasse']);
+        }
+
+        if (isset($payload['salaire'])) {
+            $payload['salaire'] = (float) $payload['salaire'];
+        }
+
+        return $payload;
     }
 
-    public function storeCaissier(Request $request)
+    /** Champs générés automatiquement en plus du matricule : nom du champ => préfixe de série. */
+    private function champsAuto(string $type): array
     {
-        $response = $this->api->post('/admin/employes/caissiers', $request->all());
-        return $response->successful()
-            ? redirect()->route('admin.caissiers.index')->with('success', 'Caissier créé avec succès.')
-            : back()->withErrors($response->json()['message'] ?? 'Erreur lors de la création.')->withInput();
+        return collect(TypesEmployes::get($type)['champs'])->filter(fn ($c) => isset($c['auto']))->map(fn ($c) => $c['auto'])->all();
     }
 
-    public function updateCaissier(Request $request, $id)
+    /**
+     * Prochains identifiants (matricule et champs « auto ») à partir de la liste des employés du type.
+     */
+    private function identifiantsSuivants(string $type, array $employes): array
     {
-        $response = $this->api->put("/admin/employes/caissiers/{$id}", $request->all());
-        return $response->successful()
-            ? redirect()->route('admin.caissiers.index')->with('success', 'Caissier mis à jour avec succès.')
-            : back()->withErrors($response->json()['message'] ?? 'Erreur lors de la mise à jour.')->withInput();
-    }
+        $suivants = ['matricule' => GenerateurIdentifiant::suivantDepuis($employes, 'matricule', TypesEmployes::get($type)['prefixe'])];
 
-    public function destroyCaissier($id)
-    {
-        $this->api->delete("/admin/employes/caissiers/{$id}");
-        return redirect()->route('admin.caissiers.index')->with('success', 'Caissier supprimé avec succès.');
-    }
+        foreach ($this->champsAuto($type) as $champ => $prefixe) {
+            $suivants[$champ] = GenerateurIdentifiant::suivantDepuis($employes, $champ, $prefixe);
+        }
 
-    // ==========================================
-    // 3. MÉCANICIENS
-    // ==========================================
-    public function indexMecaniciens()
-    {
-        $response = $this->api->get('/admin/employes/mecaniciens');
-        $mecaniciens = $response->successful() ? $response->json() : [];
-        return view('admin.employes.mecaniciens.index', compact('mecaniciens'));
-    }
-
-    public function createMecanicien()
-    {
-        return view('admin.employes.mecaniciens.create');
-    }
-
-    public function storeMecanicien(Request $request)
-    {
-        $response = $this->api->post('/admin/employes/mecaniciens', $request->all());
-        return $response->successful()
-            ? redirect()->route('admin.mecaniciens.index')->with('success', 'Mécanicien créé avec succès.')
-            : back()->withErrors($response->json()['message'] ?? 'Erreur lors de la création.')->withInput();
-    }
-
-    public function updateMecanicien(Request $request, $id)
-    {
-        $response = $this->api->put("/admin/employes/mecaniciens/{$id}", $request->all());
-        return $response->successful()
-            ? redirect()->route('admin.mecaniciens.index')->with('success', 'Mécanicien mis à jour avec succès.')
-            : back()->withErrors($response->json()['message'] ?? 'Erreur lors de la mise à jour.')->withInput();
-    }
-
-    public function destroyMecanicien($id)
-    {
-        $this->api->delete("/admin/employes/mecaniciens/{$id}");
-        return redirect()->route('admin.mecaniciens.index')->with('success', 'Mécanicien supprimé avec succès.');
-    }
-
-    // ==========================================
-    // 4. RESPONSABLES DE FLOTTE
-    // ==========================================
-    public function indexResponsablesFlotte()
-    {
-        $response = $this->api->get('/admin/employes/responsables-flotte');
-        $responsables = $response->successful() ? $response->json() : [];
-        return view('admin.employes.responsables-flotte.index', compact('responsables'));
-    }
-
-    public function createResponsableFlotte()
-    {
-        return view('admin.employes.responsables-flotte.create');
-    }
-
-    public function storeResponsableFlotte(Request $request)
-    {
-        $response = $this->api->post('/admin/employes/responsables-flotte', $request->all());
-        return $response->successful()
-            ? redirect()->route('admin.responsables-flotte.index')->with('success', 'Responsable de flotte créé avec succès.')
-            : back()->withErrors($response->json()['message'] ?? 'Erreur lors de la création.')->withInput();
-    }
-
-    public function updateResponsableFlotte(Request $request, $id)
-    {
-        $response = $this->api->put("/admin/employes/responsables-flotte/{$id}", $request->all());
-        return $response->successful()
-            ? redirect()->route('admin.responsables-flotte.index')->with('success', 'Responsable de flotte mis à jour avec succès.')
-            : back()->withErrors($response->json()['message'] ?? 'Erreur lors de la mise à jour.')->withInput();
-    }
-
-    public function destroyResponsableFlotte($id)
-    {
-        $this->api->delete("/admin/employes/responsables-flotte/{$id}");
-        return redirect()->route('admin.responsables-flotte.index')->with('success', 'Responsable de flotte supprimé avec succès.');
-    }
-
-    // ==========================================
-    // 5. AGENTS D'EXPLOITATION
-    // ==========================================
-    public function indexAgentsExploitation()
-    {
-        $response = $this->api->get('/admin/employes/agents-exploitation');
-        $agents = $response->successful() ? $response->json() : [];
-        return view('admin.employes.agents-exploitation.index', compact('agents'));
-    }
-
-    public function createAgentExploitation()
-    {
-        return view('admin.employes.agents-exploitation.create');
-    }
-
-    public function storeAgentExploitation(Request $request)
-    {
-        $response = $this->api->post('/admin/employes/agents-exploitation', $request->all());
-        return $response->successful()
-            ? redirect()->route('admin.agents-exploitation.index')->with('success', 'Agent d\'exploitation créé avec succès.')
-            : back()->withErrors($response->json()['message'] ?? 'Erreur lors de la création.')->withInput();
-    }
-
-    public function updateAgentExploitation(Request $request, $id)
-    {
-        $response = $this->api->put("/admin/employes/agents-exploitation/{$id}", $request->all());
-        return $response->successful()
-            ? redirect()->route('admin.agents-exploitation.index')->with('success', 'Agent d\'exploitation mis à jour avec succès.')
-            : back()->withErrors($response->json()['message'] ?? 'Erreur lors de la mise à jour.')->withInput();
-    }
-
-    public function destroyAgentExploitation($id)
-    {
-        $this->api->delete("/admin/employes/agents-exploitation/{$id}");
-        return redirect()->route('admin.agents-exploitation.index')->with('success', 'Agent d\'exploitation supprimé avec succès.');
+        return $suivants;
     }
 }

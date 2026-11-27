@@ -4,75 +4,59 @@ namespace App\Http\Controllers\Admin\Billetterie;
 
 use App\Http\Controllers\Controller;
 use App\Services\MaliTransApiService;
+use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\View\View;
 
+/**
+ * Billets ponctuels : consultation par trajet et annulation (voir API.md §5.6).
+ *
+ * La vente est faite à bord par le receveur (POST /billets/acheter, rôle CTR) : elle n'existe pas au back-office.
+ */
 class BilletController extends Controller
 {
     public function __construct(private readonly MaliTransApiService $api) {}
 
-    public function index()
+    public function index(Request $request): View
     {
-        $billetsResp = $this->api->get('/billets');
-        $billets = $billetsResp->successful() ? $billetsResp->json() : [];
-
-        $affectationsResp = $this->api->get('/admin/affectations');
-        $affectations = $affectationsResp->successful() ? $affectationsResp->json() : [];
-
-        $passagersResp = $this->api->get('/admin/passagers');
-        $passagers = $passagersResp->successful() ? $passagersResp->json() : [];
-
-        return view('admin.billetterie.billets.index', compact(
-            'billets',
-            'affectations',
-            'passagers'
-        ));
-    }
-
-    public function store(Request $request)
-    {
-        $validated = $request->validate([
-            'passagerId'        => 'nullable|integer',
-            'affectationId'     => 'required|integer',
-            'siegeId'           => 'nullable|integer',
-            'modePaiement'      => 'required|string|max:50',
-            'referencePaiement' => 'nullable|string|max:100',
+        $filtres = $request->validate([
+            'date' => 'nullable|date_format:Y-m-d',
+            'affectationId' => 'nullable|integer',
         ]);
+        $date = $filtres['date'] ?? now()->toDateString();
 
-        $reference = !empty($validated['referencePaiement'])
-            ? trim($validated['referencePaiement'])
-            : 'BIL-' . now()->format('YmdHis') . '-' . strtoupper(bin2hex(random_bytes(2)));
+        // Trajets du jour choisi (100 = taille maximale d'une page de l'API).
+        $trajets = $this->api->liste($this->api->get('/admin/affectations', ['date' => $date, 'taille' => 100]));
+        $trajetId = (int) ($filtres['affectationId'] ?? 0) ?: null;
+        $trajet = collect($trajets)->firstWhere('id', $trajetId);
 
-        $payload = [
-            'passagerId'        => !empty($validated['passagerId']) ? (int) $validated['passagerId'] : null,
-            'affectationId'     => (int) $validated['affectationId'],
-            'siegeId'           => !empty($validated['siegeId']) ? (int) $validated['siegeId'] : null,
-            'modePaiement'      => $validated['modePaiement'],
-            'referencePaiement' => $reference,
-        ];
+        $billets = $trajetId ? $this->api->liste($this->api->get("/billets/trajet/{$trajetId}")) : [];
+        $valides = collect($billets)->where('statut', 'VALIDE');
 
-        $response = $this->api->post('/billets/acheter', $payload);
-
-        if ($response->failed()) {
-            $errorMsg = $response->json('message') ?? 'Erreur lors de l’émission du billet.';
-            return back()->withInput()->with('error', $errorMsg);
-        }
-
-        return redirect()
-            ->route('admin.billetterie.billets.index')
-            ->with('success', 'Billet émis avec succès (Réf: ' . $reference . ').');
+        return view('admin.billetterie.billets.index', [
+            'date' => $date,
+            'trajets' => $trajets,
+            'trajet' => $trajet,
+            'trajetId' => $trajetId,
+            'billets' => $billets,
+            'synthese' => [
+                'valides' => $valides->count(),
+                'montant' => $valides->sum('montantPaye'),
+                'annules' => collect($billets)->where('statut', 'ANNULE')->count(),
+                'horsLigne' => collect($billets)->where('horsLigne', true)->count(),
+            ],
+        ]);
     }
 
-    public function annuler($id)
+    public function annuler(Request $request, string $id): RedirectResponse
     {
-        $response = $this->api->patch("/billets/{$id}/annuler");
+        $donnees = $request->validate(['motif' => 'required|string|max:255']);
+        $response = $this->api->post("/billets/{$id}/annuler", ['motif' => trim($donnees['motif'])]);
 
         if ($response->failed()) {
-            $errorMsg = $response->json('message') ?? 'Impossible d’annuler ce billet.';
-            return back()->with('error', $errorMsg);
+            return back()->withErrors($this->api->erreurs($response, 'Impossible d’annuler ce billet.'));
         }
 
-        return redirect()
-            ->route('admin.billetterie.billets.index')
-            ->with('success', 'Le billet a bien été annulé.');
+        return back()->with('success', 'Billet '.($response->json('numeroBillet') ?? '').' annulé (contre-écriture enregistrée).');
     }
 }

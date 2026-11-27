@@ -1,162 +1,90 @@
 @extends('admin.layouts.app')
 
-@section('title', 'Gestion des Billets')
+@section('title', 'Billets ponctuels')
+
+@use('App\Support\Statuts')
+@use('Illuminate\Support\Carbon')
+@use('Illuminate\Support\Js')
+
+@php $fcfa = fn ($m) => number_format((float) $m, 0, ',', ' ') . ' FCFA'; @endphp
 
 @section('content')
-    <div class="space-y-6" x-data="{ openModal: false }">
-        @if (session('error'))
-            <div class="p-4 rounded-xl bg-red-50 dark:bg-red-500/10 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-500/20 text-sm font-medium">
-                {{ session('error') }}
+    <div x-data="{ annulerModalOpen: false, annulerUrl: '', annulerNumero: '' }">
+        <x-page-header title="Billets ponctuels" description="Billets vendus à bord par les receveurs (espèces), consultés par trajet. Une erreur de vente se corrige par annulation." />
+
+        <form method="GET" action="{{ route('admin.billetterie.billets.index') }}" class="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl p-4 shadow-sm mb-6 flex flex-col sm:flex-row sm:items-end gap-4">
+            <x-input name="date" type="date" label="Date" :value="$date" :max="now()->toDateString()" class="sm:w-48" onchange="this.form.affectationId.value = ''; this.form.requestSubmit()" />
+            <x-select name="affectationId" label="Trajet" class="flex-1" onchange="this.form.requestSubmit()"
+                      :placeholder="count($trajets) ? 'Sélectionner un trajet (' . count($trajets) . ' ce jour)' : 'Aucun trajet ce jour'">
+                @foreach($trajets as $t)
+                    <option value="{{ $t['id'] }}" @selected($trajetId === $t['id'])>
+                        {{ substr($t['heureDebut'], 0, 5) }}–{{ substr($t['heureFin'], 0, 5) }} · {{ $t['numeroLigne'] ?? '' }} {{ $t['nomLigne'] ?? '' }} · {{ $t['numeroBusVehicule'] ?? '' }} · {{ Statuts::libelle(Statuts::TRAJET, $t['statut'] ?? null) }}
+                    </option>
+                @endforeach
+            </x-select>
+            <noscript><x-button>Afficher</x-button></noscript>
+        </form>
+
+        @if($trajet)
+            <div class="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+                <x-stat label="Billets valides" :value="$synthese['valides']" />
+                <x-stat label="Encaissé (hors annulés)" :value="$fcfa($synthese['montant'])" />
+                <x-stat label="Annulés" :value="$synthese['annules']" :tone="$synthese['annules'] ? 'warning' : null" />
+                <x-stat label="Vendus hors ligne" :value="$synthese['horsLigne']" />
             </div>
         @endif
 
-        @if (session('success'))
-            <div class="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-500/20 text-sm font-medium">
-                {{ session('success') }}
-            </div>
-        @endif
+        <x-table :searchable="count($billets) > 0" search-placeholder="Rechercher un numéro de billet ou un passager…" :columns="['N° billet', 'Émission', 'Passager', ['Montant', 'right'], 'Statut', ['Action', 'right']]">
+            @forelse($billets as $b)
+                <tr class="hover:bg-zinc-50 dark:hover:bg-zinc-800/30 transition duration-150" data-recherche="{{ $b['numeroBillet'] }} {{ $b['passagerNomComplet'] ?? '' }} {{ $b['referencePaiement'] ?? '' }}">
+                    <td class="px-6 py-4">
+                        <div class="font-medium font-mono text-zinc-900 dark:text-zinc-200">{{ $b['numeroBillet'] }}</div>
+                        <div class="text-xs text-zinc-500 dark:text-zinc-400 font-mono mt-0.5">{{ $b['referencePaiement'] ?? '' }}</div>
+                    </td>
+                    <td class="px-6 py-4 text-zinc-700 dark:text-zinc-300">
+                        <span class="font-mono">{{ !empty($b['dateEmission']) ? Carbon::parse($b['dateEmission'])->format('H:i') : '—' }}</span>
+                        @if(!empty($b['horsLigne']))
+                            <span class="ml-1 px-1.5 py-0.5 rounded text-[10px] font-medium bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-400 border border-zinc-200 dark:border-zinc-700">Hors ligne</span>
+                        @endif
+                    </td>
+                    <td class="px-6 py-4 text-zinc-700 dark:text-zinc-300">
+                        @if(!empty($b['passagerId']))
+                            <a href="{{ route('admin.passagers.show', $b['passagerId']) }}" class="hover:underline">{{ $b['passagerNomComplet'] }}</a>
+                        @else
+                            <span class="text-zinc-500">{{ $b['passagerNomComplet'] ?? 'Passager ponctuel' }}</span>
+                        @endif
+                    </td>
+                    <td class="px-6 py-4 text-right font-medium font-mono tabular-nums text-zinc-900 dark:text-zinc-200">{{ $fcfa($b['montantPaye'] ?? 0) }}</td>
+                    <td class="px-6 py-4">
+                        <x-badge :enum="Statuts::BILLET" :value="$b['statut'] ?? null" />
+                        @if(!empty($b['motifAnnulation']))
+                            <div class="text-[11px] text-zinc-500 dark:text-zinc-400 mt-1 max-w-48 truncate" title="{{ $b['motifAnnulation'] }}">{{ $b['motifAnnulation'] }}</div>
+                        @endif
+                    </td>
+                    <td class="px-6 py-4 text-right">
+                        @if(($b['statut'] ?? null) === 'VALIDE')
+                            <x-action variant="danger" x-on:click="annulerModalOpen = true; annulerUrl = {{ Js::from(route('admin.billetterie.billets.annuler', $b['id'])) }}; annulerNumero = {{ Js::from($b['numeroBillet']) }}">Annuler</x-action>
+                        @else
+                            <span class="text-xs text-zinc-400">—</span>
+                        @endif
+                    </td>
+                </tr>
+            @empty
+                @if($trajet)
+                    <x-empty-row :colspan="6" title="Aucun billet vendu sur ce trajet" description="Les ventes hors ligne apparaissent après la synchronisation du terminal du receveur." icon="M15 5v2m0 4v2m0 4v2M5 5a2 2 0 00-2 2v3a2 2 0 110 4v3a2 2 0 002 2h14a2 2 0 002-2v-3a2 2 0 110-4V7a2 2 0 00-2-2H5z" />
+                @else
+                    <x-empty-row :colspan="6" title="Choisissez une date puis un trajet" description="Les billets sont rattachés à un trajet : sélectionnez-le pour afficher ses ventes." icon="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+                @endif
+            @endforelse
+        </x-table>
 
-        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-            <div>
-                <h1 class="text-2xl font-bold tracking-tight text-zinc-900 dark:text-white">Billets ponctuels</h1>
-                <p class="text-sm text-zinc-500 dark:text-zinc-400">Vente de billets au guichet (avec compte passager ou passager ponctuel).</p>
-            </div>
-
-            <button @click="openModal = true" class="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-medium bg-zinc-900 text-zinc-50 dark:bg-zinc-100 dark:text-zinc-900 hover:bg-zinc-800 dark:hover:bg-zinc-200 transition shadow-sm">
-                <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 4.5v15m7.5-7.5h-15"></path></svg>
-                Émettre un billet
-            </button>
-        </div>
-
-        <div class="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl shadow-sm overflow-hidden">
-            <div class="overflow-x-auto">
-                <table class="min-w-full divide-y divide-zinc-200 dark:divide-zinc-800">
-                    <thead class="bg-zinc-50 dark:bg-zinc-900/50">
-                    <tr>
-                        <th class="px-6 py-3.5 text-left text-xs font-semibold text-zinc-500 uppercase tracking-wider">N° Billet</th>
-                        <th class="px-6 py-3.5 text-left text-xs font-semibold text-zinc-500 uppercase tracking-wider">Passager</th>
-                        <th class="px-6 py-3.5 text-left text-xs font-semibold text-zinc-500 uppercase tracking-wider">Trajet / Placement</th>
-                        <th class="px-6 py-3.5 text-left text-xs font-semibold text-zinc-500 uppercase tracking-wider">Paiement</th>
-                        <th class="px-6 py-3.5 text-left text-xs font-semibold text-zinc-500 uppercase tracking-wider">Statut</th>
-                        <th class="px-6 py-3.5 text-right text-xs font-semibold text-zinc-500 uppercase tracking-wider">Actions</th>
-                    </tr>
-                    </thead>
-                    <tbody class="divide-y divide-zinc-200 dark:divide-zinc-800">
-                    @forelse($billets as $billet)
-                        <tr class="hover:bg-zinc-50/50 dark:hover:bg-zinc-800/50 transition">
-                            <td class="px-6 py-4 whitespace-nowrap text-sm font-mono font-medium text-zinc-900 dark:text-zinc-100">
-                                {{ $billet['numeroBillet'] ?? '-' }}
-                            </td>
-                            <td class="px-6 py-4 whitespace-nowrap text-sm text-zinc-700 dark:text-zinc-300 font-medium">
-                                {{ $billet['passagerNomComplet'] ?? 'Passager ponctuel' }}
-                            </td>
-                            <td class="px-6 py-4 whitespace-nowrap text-sm text-zinc-600 dark:text-zinc-400">
-                                <span class="font-semibold text-zinc-900 dark:text-zinc-200">Ligne {{ $billet['ligneNumero'] ?? '' }}</span> - {{ $billet['ligneNom'] ?? '' }}
-                                <div class="text-xs text-zinc-400">
-                                    Bus : {{ $billet['busImmatriculation'] ?? 'N/A' }} | {{ $billet['siegeNumero'] ?? 'Placement libre' }}
-                                </div>
-                            </td>
-                            <td class="px-6 py-4 whitespace-nowrap text-sm text-zinc-700 dark:text-zinc-300">
-                                <span class="font-bold text-zinc-900 dark:text-zinc-100">{{ number_format($billet['montantPaye'] ?? 0, 0, ',', ' ') }} FCFA</span>
-                                <div class="text-xs text-zinc-500">{{ $billet['modePaiement'] ?? '' }} (Réf: {{ $billet['referencePaiement'] ?? '' }})</div>
-                            </td>
-                            <td class="px-6 py-4 whitespace-nowrap">
-                                @php
-                                    $badgeColors = [
-                                        'VALIDE'  => 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-500/20',
-                                        'UTILISE' => 'bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 border-zinc-300 dark:border-zinc-700',
-                                        'RESERVE' => 'bg-amber-50 dark:bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-200 dark:border-amber-500/20',
-                                        'ANNULE'  => 'bg-red-50 dark:bg-red-500/10 text-red-700 dark:text-red-400 border-red-200 dark:border-red-500/20',
-                                    ];
-                                    $currentBadge = $badgeColors[$billet['statut'] ?? ''] ?? 'bg-zinc-100 text-zinc-700 border-zinc-200';
-                                @endphp
-                                <span class="inline-flex items-center px-2.5 py-1 rounded-lg text-xs font-semibold border {{ $currentBadge }}">
-                                    {{ $billet['statut'] ?? 'INCONNU' }}
-                                </span>
-                            </td>
-                            <td class="px-6 py-4 whitespace-nowrap text-right text-sm">
-                                @if(($billet['statut'] ?? '') !== 'ANNULE' && ($billet['statut'] ?? '') !== 'UTILISE')
-                                    <form action="{{ route('admin.billetterie.billets.annuler', $billet['id']) }}" method="POST" class="inline" onsubmit="return confirm('Confirmer l’annulation de ce billet ?');">
-                                        @csrf
-                                        @method('PATCH')
-                                        <button type="submit" class="text-red-600 dark:text-red-400 hover:text-red-800 font-medium text-xs bg-red-50 dark:bg-red-500/10 hover:bg-red-100 dark:hover:bg-red-500/20 px-3 py-1.5 rounded-lg transition">
-                                            Annuler
-                                        </button>
-                                    </form>
-                                @else
-                                    <span class="text-zinc-400 dark:text-zinc-600 text-xs italic">Fermé</span>
-                                @endif
-                            </td>
-                        </tr>
-                    @empty
-                        <tr>
-                            <td colspan="6" class="px-6 py-12 text-center text-sm text-zinc-400 dark:text-zinc-500">
-                                Aucun billet enregistré pour le moment.
-                            </td>
-                        </tr>
-                    @endforelse
-                    </tbody>
-                </table>
-            </div>
-        </div>
-
-        <!-- Modal Émission Billet (Passager optionnel / à l'improviste) -->
-        <div x-show="openModal" class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4" style="display: none;">
-            <div @click.away="openModal = false" class="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl shadow-xl w-full max-w-lg overflow-hidden">
-                <div class="px-6 py-4 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between">
-                    <h3 class="text-lg font-bold text-zinc-900 dark:text-white">Émission d'un Billet</h3>
-                    <button @click="openModal = false" class="text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200">✕</button>
-                </div>
-
-                <form action="{{ route('admin.billetterie.billets.store') }}" method="POST" class="p-6 space-y-4">
-                    @csrf
-
-                    <div>
-                        <label class="block text-xs font-semibold uppercase tracking-wider text-zinc-600 dark:text-zinc-400 mb-1.5">
-                            Passager (Optionnel — vide = Passager ponctuel)
-                        </label>
-                        <select name="passagerId" class="w-full bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-xl px-3.5 py-2.5 text-sm text-zinc-900 dark:text-zinc-100">
-                            <option value="">Passager ponctuel (sans compte)</option>
-                            @foreach($passagers as $passager)
-                                <option value="{{ $passager['id'] }}" @selected(old('passagerId') == $passager['id'])>
-                                    {{ $passager['prenom'] }} {{ $passager['nom'] }} ({{ $passager['telephone'] ?? 'Sans tel' }})
-                                </option>
-                            @endforeach
-                        </select>
-                    </div>
-
-                    <div>
-                        <label class="block text-xs font-semibold uppercase tracking-wider text-zinc-600 dark:text-zinc-400 mb-1.5">Affectation / Trajet *</label>
-                        <select name="affectationId" required class="w-full bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-xl px-3.5 py-2.5 text-sm text-zinc-900 dark:text-zinc-100">
-                            <option value="">Sélectionner un trajet planifié...</option>
-                            @foreach($affectations as $aff)
-                                <option value="{{ $aff['id'] }}" @selected(old('affectationId') == $aff['id'])>
-                                    Ligne {{ $aff['ligne']['numero'] ?? 'N/A' }} - {{ $aff['date'] }} à {{ $aff['heureDebut'] }} (Bus: {{ $aff['vehicule']['immatriculation'] ?? 'N/A' }})
-                                </option>
-                            @endforeach
-                        </select>
-                    </div>
-
-                    <div>
-                        <label class="block text-xs font-semibold uppercase tracking-wider text-zinc-600 dark:text-zinc-400 mb-1.5">Mode de Paiement *</label>
-                        <select name="modePaiement" required class="w-full bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-xl px-3.5 py-2.5 text-sm text-zinc-900 dark:text-zinc-100">
-                            <option value="Espèces" @selected(old('modePaiement') === 'Espèces')>Espèces (Guichet)</option>
-                            <option value="Orange Money" @selected(old('modePaiement') === 'Orange Money')>Orange Money</option>
-                            <option value="Moov Money" @selected(old('modePaiement') === 'Moov Money')>Moov Money</option>
-                        </select>
-                    </div>
-
-                    <div>
-                        <label class="block text-xs font-semibold uppercase tracking-wider text-zinc-600 dark:text-zinc-400 mb-1.5">Référence de Transaction (Auto-générée si vide)</label>
-                        <input type="text" name="referencePaiement" value="{{ old('referencePaiement') }}" placeholder="Ex: ESP261120..." class="w-full bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-xl px-3.5 py-2.5 text-sm text-zinc-900 dark:text-zinc-100">
-                    </div>
-
-                    <div class="pt-4 flex items-center justify-end gap-3 border-t border-zinc-200 dark:border-zinc-800">
-                        <button type="button" @click="openModal = false" class="px-4 py-2.5 rounded-xl text-sm font-medium bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300">Annuler</button>
-                        <button type="submit" class="px-4 py-2.5 rounded-xl text-sm font-medium bg-zinc-900 text-zinc-50 dark:bg-zinc-100 dark:text-zinc-900">Valider & Émettre</button>
-                    </div>
-                </form>
-            </div>
-        </div>
+        <x-modal show="annulerModalOpen" description="Le billet n'est pas supprimé : une contre-écriture est enregistrée et le montant est retiré de la caisse du receveur. Impossible une fois les espèces du service versées.">
+            <x-slot:title>Annuler le billet <span class="font-mono" x-text="annulerNumero"></span></x-slot:title>
+            <form :action="annulerUrl" method="POST" class="space-y-4">
+                @csrf
+                <x-input name="motif" label="Motif de l'annulation" required maxlength="255" placeholder="Ex : Double vente par erreur" autocomplete="off" />
+                <x-modal-actions show="annulerModalOpen" annuler="Fermer"><x-button variant="danger">Annuler le billet</x-button></x-modal-actions>
+            </form>
+        </x-modal>
     </div>
 @endsection
