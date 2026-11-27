@@ -96,12 +96,11 @@ Les tests tournent en SQLite `:memory:` (voir `phpunit.xml`). L'API Spring Boot 
   - confirmations stylées (`data-confirm`), protection contre la double soumission, notifications ;
   - menu repliable et version mobile, recherche instantanée (`/`), états vides, barre de chargement, thème sans flash blanc ;
   - page de connexion au même thème.
-- **Backend Spring Boot** (dépôt `sprint-boot/malitrans`) : le mot de passe est facultatif en PUT (employés, passagers), via le groupe de validation `ValidationCreation`. Elle est poussée sur la branche `fix/mot-de-passe-facultatif-en-modification` (commit `19c9202`), à fusionner dans `main`.
+- **Backend Spring Boot** (dépôt `sprint-boot/malitrans`) : le mot de passe est facultatif en PUT (employés, passagers), via le groupe de validation `ValidationCreation`. Cette correction est fusionnée dans `main` (commit `19c9202`). Le front en dépend : déployer le backend en premier.
 - **Tests** : 94 tests PHPUnit, API simulée avec `Http::fake()`. Parcours de fumée réel : 28 pages en 200 avec la vraie API.
 
 ### Reste à faire
 - **Tester les interactions JS dans un navigateur** : fenêtres, toasts, recherche, étapes, menu mobile, thème. Seul le rendu serveur a été vérifié. Il n'y a aucun test navigateur automatisé (Dusk ou Playwright).
-- **Fusionner les branches** `feat/back-office-admin-complet` (front) et `fix/mot-de-passe-facultatif-en-modification` (backend). Le front suppose que la correction du backend est déployée.
 - **Rôles du back-office** : seul `ROLE_ADMIN` peut se connecter. `ROLE_CAISSIER`, `AGENT_EXPLOITATION` et `RESPONSABLE_FLOTTE` sont prévus par l'API, mais il faudrait un menu et des routes filtrés par rôle.
 - **Limites de l'API** à lever côté backend :
   - `GET /services-receveur` n'a ni pagination ni filtre de date ;
